@@ -1,0 +1,1849 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+nxsub - TUI para crear y mantener subdominios (proxy inverso) en Nginx.
+
+Probado para Ubuntu 24.04 LTS (Python 3.12, nginx 1.24). Solo libreria estandar.
+
+    sudo nxsub                      # TUI interactiva
+    sudo nxsub new api.x.com --type api --port 3010 [--cert]
+    nxsub new api.x.com --port 3010 --dry-run     # solo imprime la config
+    nxsub list | show DOMINIO | ports
+"""
+from __future__ import annotations
+
+import argparse
+import curses
+import dataclasses
+import difflib
+import json
+import locale
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import textwrap
+import time
+from dataclasses import dataclass, asdict
+from datetime import datetime
+from pathlib import Path
+
+VERSION = "1.4.1"
+
+# NXSUB_ROOT sirve solo para pruebas: mueve /etc/nginx y /etc/letsencrypt a otra
+# carpeta y evita ejecutar nginx/systemctl.
+ROOT = os.environ.get("NXSUB_ROOT", "")
+SIMULATED = bool(ROOT)
+
+
+def _p(path: str) -> Path:
+    return Path(ROOT + path) if ROOT else Path(path)
+
+
+NGINX = _p("/etc/nginx")
+LE = _p("/etc/letsencrypt")
+WWW_HTML = _p("/var/www/html")
+# Respaldos y archivos "eliminados" van FUERA de /etc/nginx para no generar
+# archivos nuevos (ni eventos) en las carpetas que vigila el monitoreo.
+BACKUP_DIR = _p("/var/backups/nxsub")
+LOGDIR = "/var/log/nginx"
+
+KINDS = {
+    "api": "API (proxy a puerto local)",
+    "front": "Front con servidor (proxy)",
+    "static": "Front estatico (carpeta)",
+}
+KIND_SHORT = {"api": "API", "front": "Front", "static": "Front estatico"}
+
+GL_U = dict(on="●", off="○", ud="↑↓", arr="→", dot="·", ok="✔ ", warn="⚠ ", info="ℹ ", err="✖ ", l="‹", r="›")
+GL_A = dict(on="*", off="-", ud="Arriba/Abajo", arr="->", dot="-", ok="OK ", warn="! ", info="i ", err="x ", l="<", r=">")
+G = GL_U
+
+
+# --------------------------------------------------------------------------
+# Modelo
+# --------------------------------------------------------------------------
+@dataclass
+class Site:
+    domain: str = ""
+    kind: str = "api"
+    host: str = "127.0.0.1"
+    port: int = 3000
+    www: bool = False
+    websocket: bool = True
+    maintenance: bool = False
+    max_body: str = ""   # vacio = no se escribe; hereda de nginx.conf
+    perf_log: bool = True
+    static_root: str = ""
+    ssl_cert: str = ""
+    ssl_key: str = ""
+
+
+DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+PATH_RE = re.compile(r"^/[A-Za-z0-9_./@+-]+$")
+BODY_RE = re.compile(r"^\d+[kKmMgG]?$")
+
+
+def normalize_domain(s: str) -> str:
+    s = (s or "").strip().lower()
+    s = re.sub(r"^[a-z]+://", "", s)
+    s = s.split("/")[0].split(":")[0].rstrip(".")
+    return s
+
+
+def validate_site(s: Site) -> dict:
+    """Devuelve {campo: mensaje}. Valida estricto: esto se escribe como root en /etc/nginx."""
+    e = {}
+    if not DOMAIN_RE.match(s.domain):
+        e["domain"] = "Dominio invalido (ej: api.ejemplo.com.mx)"
+    if s.kind not in KINDS:
+        e["kind"] = "Tipo invalido"
+    if s.kind != "static":
+        if not HOST_RE.match(s.host or ""):
+            e["host"] = "Host invalido (ej: 127.0.0.1)"
+        if not (1 <= int(s.port or 0) <= 65535):
+            e["port"] = "Puerto fuera de rango (1-65535)"
+    else:
+        if not PATH_RE.match(s.static_root or ""):
+            e["static_root"] = "Ruta absoluta sin espacios (ej: /var/www/mi-front/dist)"
+    if s.max_body and not BODY_RE.match(s.max_body):
+        e["max_body"] = "Formato: 50m, 512k, 1g, o vacio para heredar de nginx.conf"
+    for k in ("ssl_cert", "ssl_key"):
+        v = getattr(s, k)
+        if v and not PATH_RE.match(v):
+            e[k] = "Ruta absoluta sin espacios"
+    if bool(s.ssl_cert) != bool(s.ssl_key):
+        e["ssl_key" if s.ssl_cert else "ssl_cert"] = "Indica certificado y llave, o deja ambos vacios"
+    return e
+
+
+# --------------------------------------------------------------------------
+# Entorno nginx
+# --------------------------------------------------------------------------
+def run(cmd, timeout=60):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except FileNotFoundError:
+        return 127, f"No se encontro el comando: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "Tiempo de espera agotado"
+
+
+def nginx_version():
+    if SIMULATED:
+        return (1, 24, 0)
+    rc, out = run(["nginx", "-v"])
+    m = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def nginx_test():
+    if SIMULATED:
+        return True, "(simulado) nginx -t"
+    rc, out = run(["nginx", "-t"])
+    return rc == 0, out
+
+
+def nginx_reload():
+    if SIMULATED:
+        return True, "(simulado) reload"
+    rc, out = run(["systemctl", "reload", "nginx"])
+    if rc != 0:
+        rc, out = run(["nginx", "-s", "reload"])
+    return rc == 0, out or "nginx recargado"
+
+
+def _read(p: Path) -> str:
+    """Lee un archivo SIN actualizar su atime (O_NOATIME; root puede)."""
+    try:
+        try:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+        except PermissionError:
+            fd = os.open(p, os.O_RDONLY)
+        with os.fdopen(fd, "r", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def active_nginx_text(deep: bool = False) -> str:
+    """Texto de nginx.conf. Solo con deep=True lee ademas conf.d/sites-enabled/snippets."""
+    parts = [_read(NGINX / "nginx.conf")]
+    if deep:
+        for d in ("conf.d", "sites-enabled", "snippets"):
+            dd = NGINX / d
+            if dd.is_dir():
+                for f in sorted(dd.iterdir()):
+                    if f.is_file() or f.is_symlink():
+                        parts.append(_read(f))
+    return "\n".join(parts)
+
+
+def strip_comments(t: str) -> str:
+    return re.sub(r"(?m)#.*$", "", t)
+
+
+def capabilities() -> dict:
+    ver = nginx_version()
+    # Normalmente los log_format estan en nginx.conf: solo se lee ese archivo.
+    # Solo si falta alguno se busca tambien en el resto (los includes).
+    def has(txt, name):
+        return bool(re.search(rf"\blog_format\s+{name}\b", txt))
+    txt = strip_comments(active_nginx_text())
+    if not (has(txt, "main") and has(txt, "api_performance")):
+        txt = strip_comments(active_nginx_text(deep=True))
+    return {
+        "main": has(txt, "main"),
+        "perf": has(txt, "api_performance"),
+        "http2_directive": bool(ver and ver >= (1, 25, 1)),
+        "ipv6": Path("/proc/net/if_inet6").exists(),
+        "opts_ssl": (LE / "options-ssl-nginx.conf").exists(),
+        "dhparams": (LE / "ssl-dhparams.pem").exists(),
+        "version": ver,
+    }
+
+
+def find_cert(s: Site):
+    """(fullchain, privkey) o None. Soporta dominio, dominio-0001... y rutas manuales."""
+    if s.ssl_cert and s.ssl_key:
+        return (s.ssl_cert, s.ssl_key)
+    live = LE / "live"
+    if not live.is_dir():
+        return None
+    cands = [live / s.domain] + sorted(live.glob(s.domain + "-[0-9][0-9][0-9][0-9]"))
+    best, best_m = None, -1.0
+    for c in cands:
+        fc, pk = c / "fullchain.pem", c / "privkey.pem"
+        if fc.exists() and pk.exists():
+            m = fc.stat().st_mtime
+            if m > best_m:
+                best, best_m = c, m
+    if not best:
+        return None
+    base = "/etc/letsencrypt/live/" + best.name
+    return (f"{base}/fullchain.pem", f"{base}/privkey.pem")
+
+
+def listening_ports() -> dict:
+    rc, out = run(["ss", "-ltnHp"], timeout=10)
+    ports = {}
+    if rc != 0:
+        return ports
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 4:
+            continue
+        m = re.search(r":(\d+)$", f[3])
+        if not m:
+            continue
+        pm = re.search(r'\(\("([^"]+)"', line)
+        ports[int(m.group(1))] = pm.group(1) if pm else "?"
+    return ports
+
+
+# --------------------------------------------------------------------------
+# Escaneo de sitios existentes
+# --------------------------------------------------------------------------
+SKIP_RE = re.compile(r"\.(?:bak|removed)-\d+$|\.(?:tmp|orig|save)$|~$")
+
+
+@dataclass
+class Entry:
+    path: Path
+    name: str
+    enabled: bool
+    loc: str  # sites | confd
+    text: str
+    domains: list
+    host: str
+    port: str
+    ssl: bool
+    managed: bool
+    meta: dict | None
+
+    @property
+    def title(self):
+        return self.domains[0] if self.domains else self.name
+
+
+def _parse_entry(path: Path, name: str, enabled: bool, loc: str) -> Entry:
+    text = _read(path)
+    clean = strip_comments(text)
+    doms = []
+    for m in re.finditer(r"server_name\s+([^;]+);", clean):
+        for tok in m.group(1).split():
+            if re.fullmatch(r"[A-Za-z0-9.*-]+", tok) and tok != "_" and tok not in doms:
+                doms.append(tok)
+    pp = re.search(r"proxy_pass\s+https?://([A-Za-z0-9._-]+):(\d+)", clean)
+    meta = None
+    mm = re.search(r"(?m)^# nxsub: (\{.*\})\s*$", text)
+    if mm:
+        try:
+            meta = json.loads(mm.group(1))
+        except ValueError:
+            meta = None
+    return Entry(
+        path=path, name=name, enabled=enabled, loc=loc, text=text, domains=doms,
+        host=pp.group(1) if pp else "", port=pp.group(2) if pp else "",
+        ssl=bool(re.search(r"listen\s+[^;]*\b443\b", clean)),
+        managed=meta is not None, meta=meta,
+    )
+
+
+def scan() -> list:
+    out = []
+    sa, se, cd = NGINX / "sites-available", NGINX / "sites-enabled", NGINX / "conf.d"
+    if sa.is_dir():
+        for p in sorted(sa.iterdir()):
+            if not p.is_file() or p.name == "default" or p.name.startswith(".") or SKIP_RE.search(p.name):
+                continue
+            out.append(_parse_entry(p, p.name, (se / p.name).exists(), "sites"))
+    if cd.is_dir():
+        for p in sorted(cd.iterdir()):
+            if not p.is_file() or p.name.startswith(".") or SKIP_RE.search(p.name):
+                continue
+            if p.name == "default.conf":
+                continue
+            if p.name.endswith(".conf"):
+                out.append(_parse_entry(p, p.name, True, "confd"))
+            elif p.name.endswith(".conf.disabled"):
+                out.append(_parse_entry(p, p.name, False, "confd"))
+    out.sort(key=lambda e: e.title)
+    return out
+
+
+# Revision automatica de conflictos: lee (solo lectura, sin tocar atime) los demas .conf UNA vez
+# y reutiliza el resultado unos segundos. Desactivable: NXSUB_CONFLICTS=0 (o --no-conflicts en 'new').
+AUTO_CONFLICTS = os.environ.get("NXSUB_CONFLICTS", "1") != "0"
+_SCAN_CACHE = {"t": 0.0, "v": None}
+LOOPBACK = {"", "localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def scan_cached(ttl: float = 30.0) -> list:
+    now = time.monotonic()
+    if _SCAN_CACHE["v"] is None or now - _SCAN_CACHE["t"] > ttl:
+        _SCAN_CACHE["v"], _SCAN_CACHE["t"] = scan(), now
+    return _SCAN_CACHE["v"]
+
+
+def invalidate_scan():
+    _SCAN_CACHE["v"] = None
+
+
+def _same_host(a: str, b: str) -> bool:
+    return (a in LOOPBACK and b in LOOPBACK) or a == b
+
+
+def port_conflicts(site, existing=None) -> list:
+    """Textos que dicen donde ya se usa el puerto: en el .conf de OTRO sitio (aunque la app no este
+    corriendo, incluso deshabilitado) o con un proceso escuchando ahora. Si editas un sitio y no
+    cambias su puerto, su propio puerto no cuenta como conflicto."""
+    if site.kind == "static" or not site.port:
+        return []
+    out = []
+    if AUTO_CONFLICTS:
+        for e in scan_cached():
+            if existing is not None and e.path == existing.path:
+                continue
+            if e.port == str(site.port) and _same_host(e.host, site.host):
+                out.append(f"esta configurado en {e.title}" + ("" if e.enabled else " (sitio deshabilitado)"))
+    own = existing is not None and existing.port == str(site.port)
+    lp = listening_ports()
+    if site.port in lp and not own and _same_host(site.host, "127.0.0.1"):
+        out.append(f"hay un proceso escuchando en ese puerto ({lp[site.port]})")
+    return out
+
+
+def detect_layout() -> str:
+    """confd si ya usan conf.d/*.conf para sus sitios; si no, sites-available/sites-enabled."""
+    cd, se = NGINX / "conf.d", NGINX / "sites-enabled"
+    n_cd = len([p for p in cd.glob("*.conf") if p.name != "default.conf"]) if cd.is_dir() else 0
+    n_se = len([p for p in se.iterdir() if p.name != "default"]) if se.is_dir() else 0
+    if n_cd > 0 and n_se == 0:
+        return "confd"
+    if n_cd > n_se:
+        return "confd"
+    return "sites"
+
+
+def candidate_paths(domain: str) -> list:
+    """Rutas donde nxsub espera el archivo del dominio (solo nombres, no se lee nada)."""
+    return [
+        (NGINX / "conf.d" / f"{domain}.conf", True, "confd"),
+        (NGINX / "conf.d" / f"{domain}.conf.disabled", False, "confd"),
+        (NGINX / "sites-available" / f"{domain}.conf", None, "sites"),
+        (NGINX / "sites-available" / domain, None, "sites"),
+    ]
+
+
+def load_entry(path: Path):
+    """Lee UN solo archivo (el que se va a editar). None si no existe."""
+    if path.name.endswith(".conf.disabled"):
+        enabled, loc = False, "confd"
+    elif path.parent.name == "sites-available":
+        enabled, loc = (NGINX / "sites-enabled" / path.name).exists(), "sites"
+    else:
+        enabled, loc = True, "confd"
+    return _parse_entry(path, path.name, enabled, loc) if path.is_file() else None
+
+
+def find_entry(domain: str, deep: bool = False):
+    """Por defecto abre solo <dominio>.conf; no lee ningun otro archivo.
+    deep=True escanea todo (solo para pantallas de listado)."""
+    for p, _, _ in candidate_paths(domain):
+        e = load_entry(p)
+        if e:
+            return e
+    if deep:
+        for e in scan():
+            if e.domains and e.domains[0] == domain:
+                return e
+    return None
+
+
+def list_names() -> list:
+    """Nombres de sitios SIN abrir ningun archivo (solo listdir)."""
+    names = []
+    for d, suf in (("sites-available", None), ("conf.d", (".conf", ".conf.disabled"))):
+        dd = NGINX / d
+        if not dd.is_dir():
+            continue
+        for p in sorted(dd.iterdir()):
+            n = p.name
+            if n.startswith(".") or n == "default" or n == "default.conf" or SKIP_RE.search(n) or not p.is_file():
+                continue
+            if suf is None or n.endswith(suf):
+                names.append(n)
+    return names
+
+
+def site_from_entry(e: Entry) -> Site:
+    keys = {f.name for f in dataclasses.fields(Site)}
+    if e.meta:
+        try:
+            return Site(**{k: v for k, v in e.meta.items() if k in keys})
+        except TypeError:
+            pass
+    clean = strip_comments(e.text)
+    s = Site(domain=e.domains[0] if e.domains else "")
+    s.www = any(d == "www." + s.domain for d in e.domains)
+    if e.port:
+        s.host, s.port = e.host, int(e.port)
+    s.websocket = bool(re.search(r"(?i)proxy_set_header\s+Upgrade", clean))
+    s.maintenance = "mantenimiento.html" in clean
+    s.perf_log = "api_performance" in clean
+    m = re.search(r"client_max_body_size\s+(\S+);", clean)
+    s.max_body = m.group(1) if m and BODY_RE.match(m.group(1)) else ""
+    # Certificado que NO es de Let's Encrypt (ej. Sectigo): se conserva la ruta tal cual.
+    c = re.search(r"ssl_certificate\s+(/[^;\s]+);", clean)
+    k = re.search(r"ssl_certificate_key\s+(/[^;\s]+);", clean)
+    if c and k and not c.group(1).startswith("/etc/letsencrypt/live/"):
+        s.ssl_cert, s.ssl_key = c.group(1), k.group(1)
+    if not e.port and re.search(r"\broot\s+/", clean):
+        s.kind = "static"
+        r = re.search(r"\broot\s+(/[^;\s]+);", clean)
+        s.static_root = r.group(1) if r else ""
+    else:
+        s.kind = "front" if s.maintenance else "api"
+    return s
+
+
+# --------------------------------------------------------------------------
+# Renderizado de la plantilla estandar
+# --------------------------------------------------------------------------
+def _body(s: Site, caps: dict) -> list:
+    d = s.domain
+    main = "main" if caps["main"] else "combined"
+    b = [
+        "# Logs",
+        f"access_log {LOGDIR}/{d}.log {main};",
+        f"error_log  {LOGDIR}/{d}.error.log;",
+    ]
+    if s.perf_log and caps["perf"]:
+        b.append(f"access_log {LOGDIR}/api_performance.log api_performance;")
+    b.append("")
+    if s.max_body:  # vacio = hereda el valor general de nginx.conf
+        b += [f"client_max_body_size {s.max_body};", ""]
+
+    if s.kind == "static":
+        b += [
+            f"root {s.static_root};",
+            "index index.html;",
+            "",
+            "location / {",
+            "    try_files $uri $uri/ /index.html;",
+            "}",
+            "",
+            r"location ~* \.(?:css|js|mjs|png|jpe?g|gif|svg|ico|webp|woff2?)$ {",
+            "    expires 7d;",
+            "}",
+        ]
+        return b
+
+    if s.maintenance:
+        b += [
+            "# Pagina de mantenimiento cuando el backend no responde",
+            "error_page 502 503 504 /mantenimiento.html;",
+            "",
+            "location = /mantenimiento.html {",
+            "    root /var/www/html;",
+            "    internal;",
+            "}",
+            "",
+            "location /error-assets/ {",
+            "    alias /var/www/html/error-assets/;",
+            "}",
+            "",
+        ]
+    b += [
+        "# Proxy a la aplicacion",
+        "location / {",
+        f"    proxy_pass http://{s.host}:{int(s.port)};",
+        "    proxy_http_version 1.1;",
+        "",
+        "    proxy_set_header Host              $host;",
+        "    proxy_set_header X-Real-IP         $remote_addr;",
+        "    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;",
+        "    proxy_set_header X-Forwarded-Proto $scheme;",
+    ]
+    if s.websocket:
+        b += [
+            "",
+            "    # WebSocket / upgrade",
+            "    proxy_set_header Upgrade    $http_upgrade;",
+            "    proxy_set_header Connection 'upgrade';",
+            "    proxy_cache_bypass          $http_upgrade;",
+        ]
+    else:
+        b += ['    proxy_set_header Connection "";']
+    b.append("}")
+    return b
+
+
+def _indent(lines: list) -> list:
+    return [("    " + l) if l else "" for l in lines]
+
+
+def render(s: Site, cert, caps: dict) -> str:
+    d = s.domain
+    names = d + (f" www.{d}" if s.www else "")
+    meta = json.dumps(asdict(s), ensure_ascii=False, separators=(",", ":"))
+    L = [
+        "# " + "=" * 68,
+        f"# {d}  -  {KIND_SHORT[s.kind]}",
+        f"# Generado con nxsub {VERSION}. Edita con:  sudo nxsub",
+        f"# nxsub: {meta}",
+        "# " + "=" * 68,
+        "",
+    ]
+    v6 = caps["ipv6"]
+    if cert:
+        L += ["# HTTP -> HTTPS", "server {", "    listen 80;"]
+        if v6:
+            L.append("    listen [::]:80;")
+        L += [f"    server_name {names};", "", "    return 301 https://$host$request_uri;", "}", "",
+              "# HTTPS", "server {"]
+        h2 = caps["http2_directive"]
+        L.append("    listen 443 ssl;" if h2 else "    listen 443 ssl http2;")
+        if v6:
+            L.append("    listen [::]:443 ssl;" if h2 else "    listen [::]:443 ssl http2;")
+        if h2:
+            L.append("    http2 on;")
+        L += [f"    server_name {names};", "",
+              "    # Certificados",
+              f"    ssl_certificate     {cert[0]};",
+              f"    ssl_certificate_key {cert[1]};"]
+        if caps["opts_ssl"]:
+            L.append("    include /etc/letsencrypt/options-ssl-nginx.conf;")
+            if caps["dhparams"]:
+                L.append("    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;")
+        else:
+            L += ["    ssl_protocols TLSv1.2 TLSv1.3;", "    ssl_session_cache shared:SSL:10m;",
+                  "    ssl_session_timeout 1d;"]
+        L.append("")
+    else:
+        L += ["# HTTP (sin certificado todavia: emitelo con certbot y vuelve a aplicar)", "server {",
+              "    listen 80;"]
+        if v6:
+            L.append("    listen [::]:80;")
+        L += [f"    server_name {names};", ""]
+    L += _indent(_body(s, caps))
+    L += ["}", ""]
+    return "\n".join(L)
+
+
+# --------------------------------------------------------------------------
+# Plan / aplicar
+# --------------------------------------------------------------------------
+@dataclass
+class Plan:
+    site: Site
+    text: str
+    path: Path
+    cert: tuple | None
+    warnings: list  # (nivel, mensaje): nivel in info|warn
+    old: str | None
+    existing: Entry | None
+
+
+def conf_path(domain: str, layout: str) -> Path:
+    if layout == "confd":
+        return NGINX / "conf.d" / f"{domain}.conf"
+    return NGINX / "sites-available" / f"{domain}.conf"
+
+
+def make_plan(site: Site, layout: str | None = None, existing: Entry | None = None) -> Plan:
+    """Arma el plan. Con AUTO_CONFLICTS lee (solo lectura) los demas .conf para avisar de puertos o
+    server_name duplicados; nunca los escribe."""
+    layout = layout or detect_layout()
+    caps = capabilities()
+    existing = existing or find_entry(site.domain)
+    path = existing.path if existing else conf_path(site.domain, layout)
+    cert = find_cert(site)
+    W = []
+
+    s = dataclasses.replace(site)
+    if s.perf_log and not caps["perf"]:
+        W.append(("warn", "No existe log_format 'api_performance' en nginx: se omite ese log."))
+    if not caps["main"]:
+        W.append(("warn", "No existe log_format 'main' en nginx: se usa 'combined'."))
+
+    if existing and existing.ssl and cert is None:
+        W.append(("warn", "OJO: el archivo actual sirve HTTPS pero no encuentro su certificado; "
+                          "si aplicas, el sitio quedaria SOLO en HTTP. Cancela o indica el certificado manual."))
+    if existing:
+        if existing.managed:
+            W.append(("info", f"Ya existe {existing.path.name} (nxsub): se actualiza con respaldo."))
+        else:
+            W.append(("warn", f"Ya existe {existing.path.name} y NO fue generado por nxsub. "
+                              "Revisa el diff con [d]; se hace respaldo y se reemplaza."))
+    clash = []
+    if AUTO_CONFLICTS:
+        others = [e for e in scan_cached() if existing is None or e.path != existing.path]
+        clash = [e.title for e in others if e.enabled and (s.domain in e.domains)]
+        if clash:
+            W.append(("warn", f"server_name duplicado en: {', '.join(clash)}"))
+    else:
+        W.append(("info", "Revision de conflictos desactivada (NXSUB_CONFLICTS=0 o --no-conflicts): no se leyeron otros .conf."))
+    if s.kind != "static":
+        pc = port_conflicts(s, existing)
+        for c in pc:
+            W.append(("warn", f"Puerto {s.port} en uso: {c}."))
+        lp = listening_ports()
+        if s.port in lp and not any("proceso" in c for c in pc):
+            W.append(("info", f"Hay un proceso escuchando en :{s.port} ({lp[s.port]})."))
+        elif s.port not in lp and not SIMULATED:
+            W.append(("info", f"Nada escucha todavia en :{s.port}: dara 502 hasta que levantes la app."))
+        if AUTO_CONFLICTS and not clash and not pc:
+            W.append(("info", f"Sin conflictos: el puerto {s.port} y el server_name no estan en otros .conf."))
+        if s.maintenance and not (WWW_HTML / "mantenimiento.html").exists():
+            W.append(("warn", "No existe /var/www/html/mantenimiento.html (la pagina de mantenimiento daria 404)."))
+    elif not Path(ROOT + s.static_root).is_dir():
+        W.append(("warn", f"La carpeta {s.static_root} no existe todavia."))
+    if cert:
+        for p in cert:
+            if not Path(ROOT + p).exists():
+                W.append(("warn", f"No existe {p}: nginx -t fallara."))
+    else:
+        W.append(("info", "Sin certificado: se genera solo HTTP (80). Despues: certbot y vuelve a aplicar."))
+        if not SIMULATED:
+            try:
+                socket.setdefaulttimeout(3)
+                socket.gethostbyname(s.domain)
+            except OSError:
+                W.append(("warn", "El dominio aun no resuelve por DNS (certbot fallara hasta crear el registro)."))
+
+    text = render(s, cert, caps)
+    old = existing.text if existing else None
+    return Plan(site=s, text=text, path=path, cert=cert, warnings=W, old=old, existing=existing)
+
+
+def _prune_backups(name: str, keep=10):
+    bks = sorted(BACKUP_DIR.glob(name + ".bak-*"))
+    for b in bks[:-keep]:
+        try:
+            b.unlink()
+        except OSError:
+            pass
+
+
+def _backup_dir() -> Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(BACKUP_DIR, 0o700)
+    return BACKUP_DIR
+
+
+def apply_plan(plan: Plan):
+    """Escribe SOLO el archivo del sitio, valida con nginx -t y recarga. Si falla, revierte.
+    No crea temporales ni respaldos dentro de /etc/nginx. -> (ok, log)"""
+    path = plan.path
+    log = []
+    invalidate_scan()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
+    old_bytes = None
+    if path.exists():
+        old_bytes = path.read_bytes()
+        backup = _backup_dir() / (path.name + ".bak-" + datetime.now().strftime("%Y%m%d%H%M%S"))
+        backup.write_bytes(old_bytes)
+        os.chmod(backup, 0o600)
+        log.append(f"Respaldo: {backup}")
+        path.write_text(plan.text)          # se sobreescribe en sitio (mismo inodo y permisos)
+    else:
+        with open(path, "x") as f:          # archivo nuevo: sin temporal ni rename
+            f.write(plan.text)
+        os.chmod(path, 0o644)
+    log.append(f"Escrito: {path}")
+
+    link = None
+    if path.parent.name == "sites-available" and (plan.existing is None or plan.existing.enabled):
+        link = NGINX / "sites-enabled" / path.name
+        if link.exists() or link.is_symlink():
+            link = None
+        else:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(f"../sites-available/{path.name}", link)
+            log.append(f"Habilitado: {link}")
+
+    ok, out = nginx_test()
+    log.append(out)
+    if not ok:
+        if old_bytes is not None:
+            path.write_bytes(old_bytes)
+            backup.unlink(missing_ok=True)
+        else:
+            path.unlink(missing_ok=True)
+        if link:
+            link.unlink(missing_ok=True)
+        log.append("nginx -t FALLO: se revirtieron los cambios.")
+        return False, "\n".join(log)
+
+    if plan.existing is None or plan.existing.enabled:
+        ok, out = nginx_reload()
+        log.append(out)
+        if not ok:
+            return False, "\n".join(log + ["El reload fallo (la config es valida; revisa systemctl status nginx)."])
+    else:
+        log.append("El sitio esta deshabilitado: no se recarga nginx.")
+    if backup:
+        _prune_backups(path.name)
+    return True, "\n".join(log)
+
+
+def set_enabled(e: Entry, enable: bool):
+    """Habilita/deshabilita un sitio. -> (ok, log)"""
+    invalidate_scan()
+    if e.loc == "sites":
+        link = NGINX / "sites-enabled" / e.path.name
+        if enable:
+            if not (link.exists() or link.is_symlink()):
+                os.symlink(f"../sites-available/{e.path.name}", link)
+        else:
+            link.unlink(missing_ok=True)
+        undo = (lambda: link.unlink(missing_ok=True)) if enable else (
+            lambda: os.symlink(f"../sites-available/{e.path.name}", link))
+    else:
+        src = e.path
+        if enable and not src.name.endswith(".disabled"):
+            return True, "Ya esta habilitado"
+        dst = src.with_name(src.name[: -len(".disabled")]) if enable else src.with_name(src.name + ".disabled")
+        src.rename(dst)
+        undo = lambda: dst.rename(src)
+    ok, out = nginx_test()
+    if not ok:
+        undo()
+        return False, out + "\nSe revirtio el cambio."
+    ok2, out2 = nginx_reload()
+    return ok2, f"{out}\n{out2}"
+
+
+def remove_site(e: Entry):
+    """Mueve la config a /var/backups/nxsub/*.removed-FECHA (recuperable) y recarga. -> (ok, log)"""
+    invalidate_scan()
+    ts = datetime.now().strftime("%Y%m%d%H%M%S")
+    dst = _backup_dir() / (e.path.name.replace(".disabled", "") + ".removed-" + ts)
+    link = NGINX / "sites-enabled" / e.path.name
+    had_link = e.loc == "sites" and (link.exists() or link.is_symlink())
+    if had_link:
+        link.unlink()
+    shutil.move(str(e.path), str(dst))
+
+    def undo():
+        shutil.move(str(dst), str(e.path))
+        if had_link:
+            os.symlink(f"../sites-available/{e.path.name}", link)
+
+    ok, out = nginx_test()
+    if not ok:
+        undo()
+        return False, out + "\nSe revirtio el cambio."
+    ok2, out2 = nginx_reload()
+    return ok2, f"Movido a {dst}\n{out}\n{out2}\nNo se tocaron certificados ni logs."
+
+
+def certbot_cmd(site: Site, managed: bool):
+    """managed: solo obtiene el cert (nxsub regenera el .conf). Si no, certbot edita el archivo."""
+    cmd = ["certbot"] + (["certonly"] if managed else []) + ["--nginx", "-d", site.domain]
+    if site.www:
+        cmd += ["-d", "www." + site.domain]
+    return cmd
+
+
+def suggest_port(start=3000):
+    """Siguiente puerto libre: ni escuchando (ss) ni en el proxy_pass de ningun .conf,
+    aunque ese sitio no tenga la app corriendo o este deshabilitado."""
+    used = set(listening_ports())
+    if AUTO_CONFLICTS:
+        for e in scan_cached():
+            if e.port.isdigit():
+                used.add(int(e.port))
+    p = start
+    while p in used and p < 65535:
+        p += 1
+    return p
+
+
+# --------------------------------------------------------------------------
+# Logo (isotipo) y wordmark
+# --------------------------------------------------------------------------
+# El isotipo se convirtio de la imagen original a "cuartos de bloque" (cada caracter = 2x2 puntos),
+# asi conserva el grosor de los trazos. Cada logo = (filas, mascara); 'c' marca las celdas del
+# chip, que se pintan en un teal mas claro que las pistas. Tres tamanos: se elige segun la terminal.
+LOGOS_BLOQUES = [
+    (  # XL: 23 filas x 44 cols
+        [
+            "            ▐█▌   ▟█    █▙   ▐█▌            ",
+            "            ▐█▌   ██    ██   ▐█▌            ",
+            "            ▐█▙▖  ██    ██  ▗▟█▌            ",
+            "             ▝██  ██    ██  ██▘             ",
+            "              ██  ██    ██  ██              ",
+            "        ▗▟█████▀  ▜█    █▛  ▀█████▙▖        ",
+            "        ██                        ██        ",
+            "▗▄▄▄   ▗██   ▗▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▖   ██▖   ▄▄▄▖",
+            "█▙▄██████▘   ▐█▛▀▀▀▀▀▀▀▀▀▀▀▀▜█▌   ▝██████▄▟█",
+            " ▀▀▀         ▐█▌ ▐████████▌ ▐█▌         ▀▀▀ ",
+            " ▄▄▄▄▄▄▄▖    ▐█▌ ▐█▌    ▐█▌ ▐█▌    ▗▄▄▄▄▄▄▄ ",
+            " ▀▀▀▀▀▀▜█▄   ▐█▌ ▐█▌    ▐█▌ ▐█▌   ▄█▛▀▀▀▀▀▀ ",
+            "        ▝▘   ▐█▌ ▐█▌    ▐█▌ ▐█▌   ▝▘        ",
+            "▗▟█▙▄▄▄▄     ▐█▌ ▐████████▌ ▐█▌     ▄▄▄▄▟█▙▖",
+            "▜▙▄█▛▀▀▜█▙   ▐█▌            ▐█▌   ▟█▛▀▀▜█▄▟▛",
+            " ▝▀▘    ██   ▐████████████████▌   ██    ▝▀▘ ",
+            "        ██                        ██        ",
+            "        ▝▀█████▙  ██    ██  ▟█████▀▘        ",
+            "              ██  ██    ██  ██              ",
+            "             ▄█▛  ██    ██  ▜█▄             ",
+            "            ▐█▛   ██    ██   ▜█▌            ",
+            "            ▐█▌   ██    ██   ▐█▌            ",
+            "            ▐█▘   ▜█    █▛   ▝█▌            ",
+        ],
+        [
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            ".............cccccccccccccccccc.............",
+            ".............cccccccccccccccccc.............",
+            ".............ccc.cccccccccc.ccc.............",
+            ".............ccc.ccc....ccc.ccc.............",
+            ".............ccc.ccc....ccc.ccc.............",
+            ".............ccc.ccc....ccc.ccc.............",
+            ".............ccc.cccccccccc.ccc.............",
+            ".............ccc............ccc.............",
+            ".............cccccccccccccccccc.............",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+            "............................................",
+        ],
+    ),
+    (  # L: 17 filas x 32 cols
+        [
+            "         █▌  ▟▌  ▐▙  ▐█         ",
+            "         █▌  █▌  ▐█  ▐█         ",
+            "         ▝█▌ █▌  ▐█ ▐█▘         ",
+            "       ▗▄▄█▌ █▌  ▐█ ▐█▄▄▖       ",
+            "     ▗█▛▀▀▀  ▝▘  ▝▘  ▀▀▀▜█▖     ",
+            "▗▄▄  ▐█  ▗▄▄▄▄▄▄▄▄▄▄▄▄▖  █▌  ▄▄▖",
+            "▜▙█▀▀▀▀  ▐█▘        ▝█▌  ▀▀▀▀█▟▛",
+            "         ▐█ ▐█▀▀▀▀█▌ █▌         ",
+            "▝▀▀▀▀▜▙  ▐█ ▐█    █▌ █▌  ▟▛▀▀▀▀▘",
+            " ▗       ▐█ ▐█▄▄▄▄█▌ █▌       ▖ ",
+            "█▛████▄  ▐█ ▝▀▀▀▀▀▀▘ █▌  ▄████▜█",
+            "▝▀▘  ▐█  ▝▀▀▀▀▀▀▀▀▀▀▀▀▘  █▌  ▝▀▘",
+            "     ▝█▙▄▄▄  ▄▖  ▗▄  ▄▄▄▟█▘     ",
+            "          █▌ █▌  ▐█ ▐█          ",
+            "         ▗█▌ █▌  ▐█ ▐█▖         ",
+            "         █▌  █▌  ▐█  ▐█         ",
+            "         █▌  █▌  ▐█  ▐█         ",
+        ],
+        [
+            "................................",
+            "................................",
+            "................................",
+            "................................",
+            "................................",
+            "..........cccccccccccc..........",
+            ".........ccc........cc..........",
+            ".........cc.cccccccc.c..........",
+            ".........cc.cc....cc.c..........",
+            ".........cc.cccccccc.c..........",
+            ".........cc..cccccc..c..........",
+            ".........ccccccccccccc..........",
+            "................................",
+            "................................",
+            "................................",
+            "................................",
+            "................................",
+        ],
+    ),
+    (  # S: 13 filas x 24 cols
+        [
+            "       █  █  █  █       ",
+            "       █▖ █  █ ▗█       ",
+            "       ▐█ █  █ █▌       ",
+            "    ▟▛▀▀▘ ▀  ▀ ▝▀▀▜▙    ",
+            "○▄▄▄█▌ ▟████████▙ ▐█▄▄▄○",
+            "       █▌▐████▌▐█       ",
+            "▝▀▀▀█▖ █▌▐▌  ▐▌▐█ ▗█▀▀▀▘",
+            "▄▄▄▄▖  █▌▐████▌▐█  ▗▄▄▄▄",
+            "○▀▀▀█▌ █▙▄▄▄▄▄▄▟█ ▐█▀▀▀○",
+            "    ▜▙▄▄▖ ▄  ▄ ▗▄▄▟▛    ",
+            "       ▐█ █  █ █▌       ",
+            "      ▗█▘ █  █ ▝█▖      ",
+            "      ▝█  █  █  █▘      ",
+        ],
+        [
+            "........................",
+            "........................",
+            "........................",
+            "........................",
+            ".......cccccccccc.......",
+            ".......cccccccccc.......",
+            ".......cccc..cccc.......",
+            ".......cccccccccc.......",
+            ".......cccccccccc.......",
+            "........................",
+            "........................",
+            "........................",
+            "........................",
+        ],
+    ),
+]
+
+
+# Alternativa de solo lineas (si tu fuente no trae los caracteres de bloque): NXSUB_LOGO=lineas
+_HM = str.maketrans("╭╮╰╯╲╱╔╗╚╝┏┓┗┛", "╮╭╯╰╱╲╗╔╝╚┓┏┛┗")   # espejo horizontal
+_VM = str.maketrans("╭╮╰╯╔╗╚╝┏┓┗┛╧╤", "╰╯╭╮╚╝╔╗┗┛┏┓╤╧")   # espejo vertical
+_CHIP_LINES = set("╔╗╚╝═║╧╤┏┓┗┛━┃")
+
+
+def _build_logo(top_left: list, mid_left: str):
+    full = lambda r: r + r[::-1].translate(_HM)
+    rows = [full(r) for r in top_left] + [full(mid_left)] + [full(r.translate(_VM)) for r in reversed(top_left)]
+    return rows, ["".join("c" if ch in _CHIP_LINES else "." for ch in r) for r in rows]
+
+
+LOGOS_LINEAS = [
+    _build_logo([
+        " " * 11 + "│" + " " * 3 + "│" + "  ",
+        " " * 11 + "│" + " " * 3 + "│" + "  ",
+        " " * 5 + "╭" + "─" * 5 + "╯" + "   " + "│" + "  ",
+        " " * 5 + "│" + " " * 9 + "│" + "  ",
+        " " * 5 + "│" + "   " + "╔" + "═" * 5 + "╧" + "══",
+        "○" + "─" * 4 + "╯" + "   " + "║" + " " * 8,
+        " " * 9 + "║" + "   " + "┏" + "━" * 4,
+        " " * 9 + "║" + "   " + "┃" + " " * 4,
+    ], "─" * 6 + "╲" + "  " + "║" + "   " + "┃" + " " * 4),
+    _build_logo([
+        " " * 6 + "│" + " " * 5 + "│" + " ",
+        " " * 3 + "╭" + "──" + "╯" + " " * 5 + "│" + " ",
+        " " * 3 + "│" + " " * 8 + "│" + " ",
+        " " * 3 + "│" + "    " + "╔" + "═══" + "╧" + "═",
+        "○" + "──" + "╯" + "    " + "║" + " " * 5,
+        " " * 8 + "║" + "  " + "┏" + "━━",
+    ], "───" + "╲" + "    " + "║" + "  " + "┃" + "  "),
+]
+LOGO_SETS = {"bloques": LOGOS_BLOQUES, "lineas": LOGOS_LINEAS}
+
+# Wordmark "NXSUB" (tipo ANSI Shadow, 6 filas): relleno █ claro y sombra en teal.
+WORD_BIG = [
+    "███╗   ██╗██╗  ██╗███████╗██╗   ██╗██████╗ ",
+    "████╗  ██║╚██╗██╔╝██╔════╝██║   ██║██╔══██╗",
+    "██╔██╗ ██║ ╚███╔╝ ███████╗██║   ██║██████╔╝",
+    "██║╚██╗██║ ██╔██╗ ╚════██║██║   ██║██╔══██╗",
+    "██║ ╚████║██╔╝ ██╗███████║╚██████╔╝██████╔╝",
+    "╚═╝  ╚═══╝╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ",
+]
+WORD_W = len(WORD_BIG[0])
+
+_ASCII_MAP = str.maketrans({
+    "─": "-", "│": "|", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "╲": "\\", "╱": "/", "○": "o",
+    "╔": "+", "╗": "+", "╚": "+", "╝": "+", "╧": "+", "╤": "+", "═": "=", "║": "|",
+    "┏": "+", "┓": "+", "┗": "+", "┛": "+", "━": "=", "┃": "|",
+    **{c: "#" for c in "█▀▄▌▐▘▝▖▗▛▜▙▟▚▞"},
+})
+
+
+def draw_banner(ui, y0: int, h: int, w: int, n_items: int, info: list) -> int:
+    """Dibuja logo + wordmark + info a la derecha. Devuelve las filas usadas.
+    Prefiere un wordmark legible (grande); si no cabe, baja el tamano del logo antes que el del texto."""
+    sets = LOGO_SETS.get(os.environ.get("NXSUB_LOGO", "bloques"), LOGOS_BLOQUES)
+    fits_h = [(r, m) for r, m in sets if h >= y0 + len(r) + 1 + n_items + 3]
+    choice = next(((r, m, True) for r, m in fits_h if w >= 2 + len(r[0]) + 4 + WORD_W), None) \
+        or next(((r, m, False) for r, m in fits_h if w >= 2 + len(r[0]) + 4 + 36), None)
+    if choice is None:                      # terminal chica: solo texto
+        for i, (txt, attr) in enumerate(info):
+            ui.put(y0 + i, 2, txt, attr)
+        return len(info)
+    rows, mask, big = choice
+    tr = (lambda s: s.translate(_ASCII_MAP)) if G is GL_A else (lambda s: s)
+    for i, row in enumerate(rows):
+        for j, ch in enumerate(row):
+            if ch != " ":
+                ui.put(y0 + i, 2 + j, tr(ch), ui.A_CHIP if mask[i][j] == "c" else ui.A_LOGO)
+    x = 2 + len(rows[0]) + 4
+    block = (len(WORD_BIG) if big else 1) + 1 + 2 + 1 + len(info)
+    y = y0 + max(0, (len(rows) - block) // 2)
+    if big:
+        for row in WORD_BIG:
+            for j, ch in enumerate(row):
+                if ch != " ":
+                    ui.put(y, x + j, tr(ch), ui.A_WORD if ch == "█" else ui.A_LOGO)
+            y += 1
+    else:
+        ui.put(y, x, "N X S U B", ui.A_WORD)
+        y += 1
+    y += 1
+    brand = os.environ.get("NXSUB_BRAND", "Y A N K U I L O T L")  # texto bajo el wordmark; NXSUB_BRAND="" lo oculta
+    if brand:
+        ui.put(y, x, brand, ui.A_LOGO)
+    ui.put(y + 1, x, "subdominios y proxy inverso para nginx", ui.A_DIM)
+    for i, (txt, attr) in enumerate(info):
+        ui.put(y + 3 + i, x, txt, attr)
+    return len(rows)
+
+
+# --------------------------------------------------------------------------
+# TUI (curses)
+# --------------------------------------------------------------------------
+ESC = "\x1b"
+ENTER = ("\n", "\r", curses.KEY_ENTER)
+BACK = ("\x7f", "\b", curses.KEY_BACKSPACE)
+KEY_F10 = curses.KEY_F0 + 10
+
+
+class UI:
+    def __init__(self, scr):
+        self.s = scr
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.color = curses.has_colors() and "NO_COLOR" not in os.environ
+        rich = False
+        if self.color:
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            rich = curses.COLORS >= 256
+            if rich:
+                # Tema de color (indices xterm-256). El teal del isotipo ~ #0E9A87 -> 36 (#00af87).
+                TEAL, TEAL_DK, TEAL_LT, MINT, DEEP = 36, 30, 43, 79, 23
+                pal = [
+                    (231, TEAL_DK),   # 1 barra de titulo: blanco sobre teal oscuro
+                    (16, MINT),       # 2 seleccion: negro sobre menta
+                    (78, bg),         # 3 ok
+                    (203, bg),        # 4 error
+                    (221, bg),        # 5 aviso
+                    (TEAL_LT, bg),    # 6 acento
+                    (252, DEEP),      # 7 pie
+                    (TEAL, bg),       # 8 pistas del logo
+                    (MINT, bg),       # 9 chip del logo
+                    (231, bg),        # 10 wordmark
+                    (244, bg),        # 11 texto atenuado
+                ]
+            else:
+                C = curses
+                pal = [(C.COLOR_WHITE, C.COLOR_CYAN), (C.COLOR_BLACK, C.COLOR_CYAN), (C.COLOR_GREEN, bg),
+                       (C.COLOR_RED, bg), (C.COLOR_YELLOW, bg), (C.COLOR_CYAN, bg), (C.COLOR_BLACK, C.COLOR_CYAN),
+                       (C.COLOR_CYAN, bg), (C.COLOR_GREEN, bg), (C.COLOR_WHITE, bg), (C.COLOR_WHITE, bg)]
+            for i, (fg, b) in enumerate(pal, start=1):
+                curses.init_pair(i, fg, b)
+        c = (lambda n, extra=0: curses.color_pair(n) | extra) if self.color else (lambda n, extra=0: extra)
+        self.A_TITLE = c(1, curses.A_BOLD) if self.color else curses.A_REVERSE
+        self.A_SEL = c(2) if self.color else curses.A_REVERSE
+        self.A_OK = c(3, curses.A_BOLD)
+        self.A_ERR = c(4, curses.A_BOLD)
+        self.A_WARN = c(5, curses.A_BOLD)
+        self.A_ACC = c(6, curses.A_BOLD)
+        self.A_FOOT = c(7) if self.color else curses.A_REVERSE
+        self.A_LOGO = c(8, curses.A_BOLD)
+        self.A_CHIP = c(9, curses.A_BOLD)
+        self.A_WORD = c(10, curses.A_BOLD)
+        self.A_DIM = c(11) if (self.color and rich) else curses.A_DIM
+        self.A_BOLD = curses.A_BOLD
+
+    # -- primitivas
+    def size(self):
+        return self.s.getmaxyx()
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.size()
+        if y < 0 or y >= h or x >= w or x < 0:
+            return
+        try:
+            self.s.addstr(y, x, text[: max(0, w - x)], attr)
+        except curses.error:
+            pass
+
+    def frame(self, title, footer=""):
+        self.s.erase()
+        h, w = self.size()
+        self.put(0, 0, (" " + title).ljust(w), self.A_TITLE)
+        right = f"nxsub {VERSION} "
+        self.put(0, max(0, w - len(right)), right, self.A_TITLE)
+        self.put(h - 1, 0, (" " + footer).ljust(w), self.A_FOOT)
+
+    def key(self):
+        while True:
+            try:
+                return self.s.get_wch()
+            except curses.error:
+                continue
+
+    # -- menu
+    def menu(self, title, items, sel=0, intro=None, footer=None, banner=None):
+        """items: (etiqueta, descripcion, attr). Devuelve indice o None."""
+        footer = footer or f"{G['ud']} mover   Enter elegir   Esc volver"
+        top = 0
+        items = [(it[0], it[1] if len(it) > 1 else "", it[2] if len(it) > 2 else 0) for it in items]
+        while True:
+            self.frame(title, footer)
+            h, w = self.size()
+            y0 = 2
+            if banner:
+                y0 += banner(self, y0, h, w, len(items)) + 1
+            else:
+                for i, l in enumerate(intro or []):
+                    if isinstance(l, tuple):
+                        self.put(y0 + i, 2, l[0], l[1])
+                    else:
+                        self.put(y0 + i, 2, l, self.A_DIM)
+                if intro:
+                    y0 += len(intro) + 1
+            vis = max(1, h - y0 - 3)
+            sel = max(0, min(sel, len(items) - 1))
+            if sel < top:
+                top = sel
+            if sel >= top + vis:
+                top = sel - vis + 1
+            for i in range(top, min(len(items), top + vis)):
+                label, desc, attr = items[i]
+                y = y0 + i - top
+                if i == sel:
+                    self.put(y, 1, (" " + label).ljust(w - 2), self.A_SEL)
+                else:
+                    self.put(y, 1, " " + label, attr)
+            if items and items[sel][1]:
+                self.put(h - 2, 2, items[sel][1], self.A_DIM)
+            k = self.key()
+            if k == curses.KEY_UP or k == "k":
+                sel = (sel - 1) % len(items)
+            elif k == curses.KEY_DOWN or k == "j":
+                sel = (sel + 1) % len(items)
+            elif k == curses.KEY_HOME:
+                sel = 0
+            elif k == curses.KEY_END:
+                sel = len(items) - 1
+            elif k == curses.KEY_NPAGE:
+                sel = min(len(items) - 1, sel + vis)
+            elif k == curses.KEY_PPAGE:
+                sel = max(0, sel - vis)
+            elif k in ENTER:
+                return sel
+            elif k in (ESC, "q"):
+                return None
+            elif isinstance(k, str) and k.isdigit() and 1 <= int(k) <= min(9, len(items)):
+                return int(k) - 1
+
+    # -- pager
+    def pager(self, title, lines, footer="↑↓ PgUp/PgDn desplazar   Esc/Enter cerrar", extra="", enter=True):
+        """lines: (texto, attr). Devuelve tecla extra pulsada o None."""
+        top = 0
+        while True:
+            self.frame(title, footer)
+            h, w = self.size()
+            vis = max(1, h - 2)
+            top = max(0, min(top, max(0, len(lines) - vis)))
+            for i in range(vis):
+                if top + i < len(lines):
+                    t, a = lines[top + i]
+                    self.put(1 + i, 1, t.expandtabs(4), a)
+            if len(lines) > vis:
+                pos = f" {top + 1}-{min(len(lines), top + vis)}/{len(lines)} "
+                self.put(h - 1, max(0, w - len(pos)), pos, self.A_FOOT)
+            k = self.key()
+            if k in (curses.KEY_UP, "k"):
+                top -= 1
+            elif k in (curses.KEY_DOWN, "j"):
+                top += 1
+            elif k == curses.KEY_NPAGE or k == " ":
+                top += vis - 1
+            elif k == curses.KEY_PPAGE:
+                top -= vis - 1
+            elif k in (curses.KEY_HOME, "g"):
+                top = 0
+            elif k in (curses.KEY_END, "G"):
+                top = len(lines)
+            elif k in (ESC, "q"):
+                return None
+            elif k in ENTER and enter:
+                return None
+            elif isinstance(k, str) and len(k) == 1 and k.lower() in extra:
+                return k.lower()
+
+    def message(self, title, lines, level="info"):
+        attr = {"ok": self.A_OK, "err": self.A_ERR, "warn": self.A_WARN}.get(level, self.A_ACC)
+        out = []
+        for i, l in enumerate(lines):
+            out.append((l, attr if i == 0 else 0))
+        self.pager(title, out, footer="Enter para continuar")
+
+    def confirm(self, title, lines, default=False, level="info"):
+        """Dialogo modal: un cuadro centrado con borde dibujado ENCIMA de la pantalla actual."""
+        ascii_ = G is GL_A
+        TL, TR, BL, BR, HZ, VT = ("+", "+", "+", "+", "-", "|") if ascii_ else ("┌", "┐", "└", "┘", "─", "│")
+        attr = {"warn": self.A_WARN, "err": self.A_ERR}.get(level, self.A_ACC)
+        while True:
+            h, w = self.size()
+            inner = max(24, min(w - 8, max([len(title) + 4] + [len(l) for l in lines]) + 2, 76))
+            body = []
+            for l in lines:
+                body += textwrap.wrap(l, inner, subsequent_indent="  ") or [""]
+            bw, bh = inner + 4, len(body) + 4
+            x0, y0 = max(0, (w - bw) // 2), max(1, (h - bh) // 2)
+            self.put(y0, x0, TL + HZ + " " + title + " " + HZ * max(0, bw - len(title) - 6) + TR, attr)
+            for i in range(bh - 2):
+                self.put(y0 + 1 + i, x0, VT + " " * (bw - 2) + VT, attr)
+                self.put(y0 + 1 + i, x0 + 1, " " * (bw - 2), 0)
+            for i, l in enumerate(body):
+                self.put(y0 + 1 + i, x0 + 2, l, 0)
+            self.put(y0 + bh - 2, x0 + 2, "[s/N]" if not default else "[S/n]", self.A_ACC)
+            self.put(y0 + bh - 1, x0, BL + HZ * (bw - 2) + BR, attr)
+            self.put(h - 1, 0, (" s = si   n = no   Enter = " + ("si" if default else "no")).ljust(w), self.A_FOOT)
+            self.s.refresh()
+            k = self.key()
+            if isinstance(k, str) and k.lower() in ("s", "y"):
+                return True
+            if (isinstance(k, str) and k.lower() == "n") or k == ESC:
+                return False
+            if k in ENTER:
+                return default
+
+    def run_external(self, cmd):
+        curses.def_prog_mode()
+        curses.endwin()
+        print("\n$ " + " ".join(cmd) + "\n")
+        if SIMULATED:
+            print("(simulado)")
+            rc = 0
+        else:
+            try:
+                rc = subprocess.call(cmd)
+            except FileNotFoundError:
+                print(f"No se encontro {cmd[0]}. Instalalo: sudo apt install certbot python3-certbot-nginx")
+                rc = 127
+        try:
+            input("\nEnter para volver a nxsub... ")
+        except EOFError:
+            pass
+        curses.reset_prog_mode()
+        self.s.refresh()
+        return rc
+
+    # -- formulario
+    def form(self, title, fields, values, validate, on_change=None, locked=(), focus=None):
+        idx, cur, errors = 0, {}, {}
+        if focus:   # empieza con el foco en ese campo (ej. el puerto tras rechazar el modal)
+            vis0 = [f for f in fields if f.get("show", lambda v: True)(values)]
+            idx = next((i for i, f in enumerate(vis0) if f["key"] == focus), 0)
+        msg = ""
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        while True:
+            vis = [f for f in fields if f.get("show", lambda v: True)(values)]
+            n = len(vis) + 1
+            idx = max(0, min(idx, n - 1))
+            self.frame(title, f"{G['ud']}/Tab campo  ←→/Espacio cambiar  F10 continuar  Esc cancelar")
+            h, w = self.size()
+            LW, VX = 30, 34
+            fw = max(10, min(46, w - VX - 4))
+            y = 2
+            cursor_pos = None
+            for i, f in enumerate(vis):
+                if f.get("section"):
+                    y += 1
+                    self.put(y, 2, "── " + f["section"] + " ", self.A_ACC)
+                    y += 1
+                key, t = f["key"], f["type"]
+                focused = i == idx
+                lab = ("! " if key in errors else "  ") + f["label"]
+                self.put(y, 1, lab.ljust(LW), self.A_ERR if key in errors else (self.A_BOLD if focused else 0))
+                val = values[key]
+                is_locked = key in locked
+                if t in ("text", "int"):
+                    txt = str(val)
+                    c = cur.setdefault(key, len(txt))
+                    c = max(0, min(c, len(txt)))
+                    cur[key] = c
+                    off = max(0, c - fw + 1)
+                    shown = txt[off: off + fw]
+                    attr = self.A_SEL if focused and not is_locked else (self.A_DIM if is_locked else 0)
+                    self.put(y, VX - 1, "[", 0)
+                    self.put(y, VX, shown.ljust(fw), attr)
+                    self.put(y, VX + fw, "]", 0)
+                    if focused and not is_locked:
+                        cursor_pos = (y, VX + c - off)
+                elif t == "choice":
+                    lbl = dict(f["choices"]).get(val, str(val))
+                    attr = self.A_SEL if focused and not is_locked else (self.A_DIM if is_locked else 0)
+                    self.put(y, VX - 1, f"{G['l']} ", 0)
+                    self.put(y, VX + 1, lbl.ljust(fw - 2), attr)
+                    self.put(y, VX + fw, G["r"], 0)
+                elif t == "bool":
+                    attr = self.A_SEL if focused else 0
+                    self.put(y, VX - 1, ("[x] Si" if val else "[ ] No").ljust(8), attr)
+                y += 1
+            by = y + 1
+            btn = "[ Continuar → vista previa ]" if G is GL_U else "[ Continuar -> vista previa ]"
+            self.put(by, VX, btn, self.A_SEL if idx == n - 1 else self.A_BOLD)
+            if idx < len(vis) and vis[idx].get("help"):
+                self.put(h - 3, 2, vis[idx]["help"], self.A_DIM)
+            if msg:
+                self.put(h - 2, 2, msg, self.A_ERR)
+            try:
+                curses.curs_set(1 if cursor_pos else 0)
+            except curses.error:
+                pass
+            if cursor_pos:
+                try:
+                    self.s.move(*cursor_pos)
+                except curses.error:
+                    pass
+            k = self.key()
+            msg = ""
+            f = vis[idx] if idx < len(vis) else None
+
+            def submit():
+                nonlocal errors, idx, msg
+                if "domain" in values:
+                    values["domain"] = normalize_domain(values["domain"])
+                errors = validate(values)
+                if errors:
+                    first = next((j for j, ff in enumerate(vis) if ff["key"] in errors), 0)
+                    idx = first
+                    msg = errors.get(vis[first]["key"]) or next(iter(errors.values()))
+                    return None
+                return values
+
+            if k == ESC:
+                return None
+            if k == KEY_F10:
+                if submit() is not None:
+                    return values
+                continue
+            if k in (curses.KEY_DOWN, "\t"):
+                idx = (idx + 1) % n
+                continue
+            if k in (curses.KEY_UP, curses.KEY_BTAB):
+                idx = (idx - 1) % n
+                continue
+            if k in ENTER:
+                if idx == n - 1:
+                    if submit() is not None:
+                        return values
+                else:
+                    idx = idx + 1
+                continue
+            if f is None or f["key"] in locked:
+                continue
+            key, t = f["key"], f["type"]
+            if t in ("text", "int"):
+                txt, c = str(values[key]), cur.get(key, len(str(values[key])))
+                if k == curses.KEY_LEFT:
+                    cur[key] = max(0, c - 1)
+                elif k == curses.KEY_RIGHT:
+                    cur[key] = min(len(txt), c + 1)
+                elif k == curses.KEY_HOME:
+                    cur[key] = 0
+                elif k == curses.KEY_END:
+                    cur[key] = len(txt)
+                elif k in BACK:
+                    if c > 0:
+                        values[key] = txt[: c - 1] + txt[c:]
+                        cur[key] = c - 1
+                elif k == curses.KEY_DC:
+                    values[key] = txt[:c] + txt[c + 1:]
+                elif isinstance(k, str) and k.isprintable() and len(k) == 1:
+                    if t == "int" and not k.isdigit():
+                        continue
+                    values[key] = txt[:c] + k + txt[c:]
+                    cur[key] = c + 1
+            elif t == "choice":
+                ch = [v for v, _ in f["choices"]]
+                j = ch.index(values[key]) if values[key] in ch else 0
+                if k in (curses.KEY_RIGHT, " "):
+                    values[key] = ch[(j + 1) % len(ch)]
+                elif k == curses.KEY_LEFT:
+                    values[key] = ch[(j - 1) % len(ch)]
+                else:
+                    continue
+                if on_change:
+                    on_change(values, key)
+            elif t == "bool":
+                if k in (" ", curses.KEY_LEFT, curses.KEY_RIGHT):
+                    values[key] = not values[key]
+
+
+FIELDS = [
+    dict(key="domain", label="Subdominio (FQDN)", type="text",
+         help="Ej: api.ejemplo.com  (se limpia https:// y rutas)"),
+    dict(key="kind", label="Tipo de despliegue", type="choice", choices=list(KINDS.items()),
+         help="API y Front proxifican a un puerto local; Estatico sirve una carpeta con try_files."),
+    dict(key="host", label="Host del backend", type="text", show=lambda v: v["kind"] != "static",
+         help="Normalmente 127.0.0.1"),
+    dict(key="port", label="Puerto del backend", type="int", show=lambda v: v["kind"] != "static",
+         help="Sugerido: el siguiente libre (ni escuchando ni en otro .conf). Si usas uno ocupado se te pregunta."),
+    dict(key="static_root", label="Carpeta de archivos (root)", type="text", show=lambda v: v["kind"] == "static",
+         help="Ruta absoluta, ej: /var/www/mi-front/dist"),
+    dict(key="www", label="Incluir www.<dominio>", type="bool", help="Agrega www como alias (el certificado debe cubrirlo)."),
+    dict(key="websocket", label="WebSocket / upgrade", type="bool", show=lambda v: v["kind"] != "static",
+         help="Cabeceras Upgrade/Connection como en tus configs actuales."),
+    dict(key="maintenance", label="Pagina de mantenimiento", type="bool",
+         show=lambda v: v["kind"] != "static",
+         help="Errores 502/503/504: sirve /var/www/html/mantenimiento.html si el backend esta caido."),
+    dict(key="max_body", label="client_max_body_size", type="text", section="Avanzado",
+         help="Vacio = no se escribe (usa el valor general de nginx.conf). Solo llenalo para sobreescribir."),
+    dict(key="perf_log", label="Log api_performance", type="bool", help="Agrega access_log api_performance (si el formato existe)."),
+    dict(key="ssl_cert", label="Certificado manual (opcional)", type="text",
+         help="Solo si NO usas Let's Encrypt (ej: /etc/ssl/mi-cert/fullchain.pem)."),
+    dict(key="ssl_key", label="Llave manual (opcional)", type="text", help="Ruta del privkey.pem correspondiente."),
+]
+
+
+def site_to_values(s: Site) -> dict:
+    v = asdict(s)
+    v["port"] = str(s.port)
+    return v
+
+
+def values_to_site(v: dict) -> Site:
+    d = dict(v)
+    try:
+        d["port"] = int(d.get("port") or 0)
+    except ValueError:
+        d["port"] = 0
+    return Site(**{k: d[k] for k in (f.name for f in dataclasses.fields(Site))})
+
+
+def _on_change(values, key):
+    if key == "kind":
+        values["maintenance"] = values["kind"] == "front"
+
+
+def review(ui: UI, site: Site, existing: Entry | None = None):
+    """Vista previa. -> Plan | 'edit' | None"""
+    plan = make_plan(site, existing=existing)
+    mode = "conf"
+    while True:
+        lines = []
+        width = max(30, ui.size()[1] - 8)
+        for lvl, m in sorted(plan.warnings, key=lambda x: x[0] != "warn"):
+            for j, part in enumerate(textwrap.wrap(m, width) or [""]):
+                prefix = (G["warn"] if lvl == "warn" else G["info"]) + " " if j == 0 else "    "
+                lines.append((prefix + part, ui.A_WARN if lvl == "warn" else ui.A_ACC))
+        if plan.warnings:
+            lines.append(("", 0))
+        lines.append((f"Archivo: {plan.path}", ui.A_DIM))
+        lines.append((("HTTPS con " + plan.cert[0]) if plan.cert else "Solo HTTP (sin certificado)", ui.A_DIM))
+        lines.append(("", 0))
+        if mode == "conf":
+            lines += [(l, 0) for l in plan.text.splitlines()]
+        else:
+            diff = list(difflib.unified_diff((plan.old or "").splitlines(), plan.text.splitlines(),
+                                             "actual", "nuevo", lineterm="", n=3))
+            for l in diff or ["(sin cambios)"]:
+                a = ui.A_OK if l.startswith("+") and not l.startswith("+++") else \
+                    ui.A_ERR if l.startswith("-") and not l.startswith("---") else \
+                    ui.A_ACC if l.startswith("@@") else 0
+                lines.append((l, a))
+        foot = "a APLICAR  e editar  " + ("d diff  " if plan.old is not None else "") + "Esc cancelar"
+        k = ui.pager("Vista previa - " + site.domain, lines, footer=foot, extra="ae" + ("d" if plan.old is not None else ""),
+                     enter=False)
+        if k == "a":
+            return plan
+        if k == "e":
+            return "edit"
+        if k == "d":
+            mode = "diff" if mode == "conf" else "conf"
+            continue
+        return None
+
+
+def flow_site(ui: UI, site: Site, title: str, locked=(), existing: Entry | None = None):
+    focus = None
+    while True:
+        vals = site_to_values(site)
+        res = ui.form(title, FIELDS, vals, lambda v: validate_site(values_to_site(v)), _on_change, locked, focus)
+        focus = None
+        if res is None:
+            return
+        site = values_to_site(res)
+        pc = port_conflicts(site, existing)
+        if pc:
+            lines = [f"El puerto {site.port} ya esta en uso:", ""] + [f"  {G['dot']} {c}" for c in pc] + [""]
+            if all("proceso" in c for c in pc):
+                lines.append("Si es la propia app que vas a publicar, es normal que ya escuche.")
+            else:
+                lines.append("Dos sitios apuntando al mismo puerto mandan trafico a la misma app.")
+            lines += ["", "¿Continuar con la creacion de todos modos?"]
+            if not ui.confirm("Puerto en uso", lines, level="warn"):
+                focus = "port"      # vuelve al formulario, con el cursor en el puerto
+                continue
+        plan = review(ui, site, existing)
+        if plan is None:
+            return
+        if plan == "edit":
+            continue
+        break
+    ok, log = apply_plan(plan)
+    if not ok:
+        ui.message("No se aplico", ["ERROR: la configuracion NO se aplico (todo quedo como estaba)."] + log.splitlines(), "err")
+        return
+    lines = [f"{G['ok']} Listo: {site.domain}"] + log.splitlines()
+    if plan.cert is None and not SIMULATED and ui.confirm(
+            "Certificado", [f"Sitio HTTP activo: http://{site.domain}",
+                            "¿Emitir certificado ahora con certbot y activar HTTPS?",
+                            "(requiere que el DNS ya apunte a este server)"]):
+        rc = ui.run_external(certbot_cmd(site, True))
+        if rc == 0:
+            plan2 = make_plan(site, existing=load_entry(plan.path))
+            ok2, log2 = apply_plan(plan2)
+            ui.message("HTTPS", ([f"{G['ok']} HTTPS activo: https://{site.domain}"] if ok2 else ["ERROR al aplicar HTTPS"]) + log2.splitlines(),
+                       "ok" if ok2 else "err")
+        else:
+            ui.message("certbot", ["certbot termino con error; el sitio sigue solo en HTTP."], "warn")
+        return
+    ui.message("Aplicado", lines, "ok")
+
+
+def screen_new(ui: UI):
+    s = Site()
+    s.port = suggest_port()
+    flow_site(ui, s, "Nuevo subdominio")
+
+
+def entry_row(e: Entry) -> str:
+    dom = e.title + (" (+www)" if any(d.startswith("www.") for d in e.domains) else "")
+    tgt = f":{e.port}" if e.port else "estatico"
+    return (f"{G['on'] if e.enabled else G['off']} {dom:<44.44} {tgt:<9} "
+            f"{'HTTPS' if e.ssl else 'HTTP ':<5}  {'nxsub' if e.managed else 'manual'}")
+
+
+def _relocate(path: Path):
+    """Vuelve a cargar SOLO este archivo (al deshabilitar cambia su nombre a .conf.disabled)."""
+    base = path.name[: -len(".disabled")] if path.name.endswith(".disabled") else path.name
+    for cand in (path.with_name(base), path.with_name(base + ".disabled")):
+        e = load_entry(cand)
+        if e:
+            return e
+    return None
+
+
+def screen_site(ui: UI, path: Path):
+    sel = 0
+    while True:
+        e = _relocate(path)
+        if e is None:
+            return
+        path = e.path
+        intro = [
+            (f"Archivo: {e.path}", 0),
+            (f"Estado: {'habilitado' if e.enabled else 'DESHABILITADO'}   Destino: {('http://%s:%s' % (e.host, e.port)) if e.port else 'estatico'}   "
+             f"{'HTTPS' if e.ssl else 'solo HTTP'}   {'gestionado por nxsub' if e.managed else 'manual (no generado por nxsub)'}", ui.A_DIM),
+        ]
+        items = [
+            ("Ver configuracion", ""),
+            ("Editar / regenerar con la plantilla estandar" if e.managed else "Adoptar plantilla estandar (reescribe, con diff y respaldo)", "Abre el formulario precargado y muestra vista previa."),
+            ("Emitir certificado (certbot)", "certbot certonly --nginx (nxsub) o certbot --nginx (manual)."),
+            ("Deshabilitar" if e.enabled else "Habilitar", ""),
+            ("Eliminar (se mueve a /var/backups/nxsub)", "Recuperable; no toca certificados ni logs."),
+            ("Volver", ""),
+        ]
+        r = ui.menu(e.title, items, sel=sel, intro=intro)
+        if r is None or r == 5:
+            return
+        sel = r
+        if r == 0:
+            ui.pager(str(e.path), [(l, 0) for l in e.text.splitlines()])
+        elif r == 1:
+            flow_site(ui, site_from_entry(e), "Editar " + e.title, locked=("domain",), existing=e)
+        elif r == 2:
+            site = site_from_entry(e)
+            if e.ssl or find_cert(site):
+                ui.message("Certificado", ["Este sitio ya tiene certificado.",
+                                           "Si el .conf aun no usa HTTPS, usa 'Editar / regenerar' para aplicarlo."], "warn")
+                continue
+            if not e.managed:
+                ui.message("Certificado", ["Archivo manual: certbot --nginx lo modificara directamente."], "warn")
+            if ui.confirm("certbot", ["Se ejecutara: " + " ".join(certbot_cmd(site, e.managed)), "¿Continuar?"]):
+                rc = ui.run_external(certbot_cmd(site, e.managed))
+                if rc == 0 and e.managed:
+                    ok2, log2 = apply_plan(make_plan(site, existing=e))
+                    ui.message("HTTPS", ([f"{G['ok']} HTTPS activo"] if ok2 else ["ERROR"]) + log2.splitlines(), "ok" if ok2 else "err")
+                elif rc != 0:
+                    ui.message("certbot", ["certbot termino con error."], "err")
+        elif r == 3:
+            ok, log = set_enabled(e, not e.enabled)
+            ui.message("Resultado", ([f"{G['ok']} Hecho"] if ok else ["ERROR"]) + log.splitlines(), "ok" if ok else "err")
+        elif r == 4:
+            if ui.confirm("Eliminar", [f"¿Eliminar {e.title}?", "La config se mueve a /var/backups/nxsub/ (recuperable)."]):
+                ok, log = remove_site(e)
+                ui.message("Resultado", ([f"{G['ok']} Eliminado"] if ok else ["ERROR"]) + log.splitlines(), "ok" if ok else "err")
+                if ok:
+                    return
+
+
+def screen_sites(ui: UI):
+    sel = 0
+    while True:
+        es = scan()
+        if not es:
+            ui.message("Sitios", ["No hay sitios configurados todavia."], "warn")
+            return
+        head = [("  " + "DOMINIO".ljust(44) + " " + "DESTINO".ljust(9) + " " + "SSL".ljust(5) + "  ORIGEN", ui.A_ACC)]
+        r = ui.menu("Sitios configurados", [(entry_row(e), "", 0 if e.enabled else ui.A_DIM) for e in es], sel=sel, intro=head)
+        if r is None:
+            return
+        sel = r
+        screen_site(ui, es[r].path)
+
+
+def screen_ports(ui: UI):
+    lp = listening_ports()
+    by_port = {}
+    for e in scan():   # pantalla explicita: lee los .conf (solo lectura)
+        if e.port.isdigit():
+            by_port.setdefault(int(e.port), []).append(e.title)
+    allp = sorted(set(lp) | set(by_port))
+    lines = [(f"Siguiente puerto libre sugerido: {suggest_port()}", ui.A_OK), ("", 0),
+             ("PUERTO  ESCUCHA (proceso)     NGINX (proxy_pass desde)", ui.A_ACC)]
+    for p in allp:
+        proc = lp.get(p)
+        mark = "" if proc else "  <- nada escucha"
+        lines.append((f"{p:<7} {(proc or '-'):<22} {', '.join(by_port.get(p, ['-']))}{mark}", 0 if proc or p not in by_port else ui.A_WARN))
+    if not lp:
+        lines.append(("", 0))
+        lines.append(("(No se pudo leer 'ss'; ejecuta con sudo para ver procesos.)", ui.A_DIM))
+    ui.pager("Puertos en uso", lines)
+
+
+def screen_test(ui: UI):
+    ok, out = nginx_test()
+    lines = [(f"{G['ok']} nginx -t correcto" if ok else f"{G['err']} nginx -t FALLO", ui.A_OK if ok else ui.A_ERR), ("", 0)]
+    lines += [(l, 0) for l in out.splitlines()]
+    ui.pager("nginx -t", lines)
+    if ok and ui.confirm("Recargar", ["¿Recargar nginx ahora?"]):
+        ok2, out2 = nginx_reload()
+        ui.message("Recarga", ([f"{G['ok']} Recargado"] if ok2 else ["ERROR"]) + out2.splitlines(), "ok" if ok2 else "err")
+
+
+def tui_main(scr):
+    ui = UI(scr)
+    sel = 0
+    while True:
+        n_sites = len(list_names())   # solo nombres de archivo: no se abre ningun .conf
+        ver = nginx_version()
+        lay = detect_layout()
+        dest = "conf.d/<dominio>.conf" if lay == "confd" else "sites-available/<dominio>.conf (+ symlink)"
+        info = [
+            (f"nginx {'.'.join(map(str, ver)) if ver else 'NO DETECTADO'}   {G['dot']}   {n_sites} sitios", ui.A_DIM),
+            (f"nuevos en: /etc/nginx/{dest}", ui.A_DIM),
+        ]
+        if SIMULATED:
+            info.append(("MODO SIMULADO (NXSUB_ROOT): no se ejecuta nginx ni certbot", ui.A_WARN))
+        items = [
+            ("Nuevo subdominio", "Crea un proxy inverso con la plantilla estandar (API / Front / Estatico)."),
+            (f"Sitios configurados ({n_sites})", "Ver, editar, certificado, habilitar/deshabilitar, eliminar. (Lee los .conf, solo lectura.)"),
+            ("Puertos en uso / siguiente libre", "Evita choques de puertos entre apps. (Lee los .conf, solo lectura.)"),
+            ("Probar configuracion y recargar nginx", "nginx -t  +  reload"),
+            ("Salir", ""),
+        ]
+        r = ui.menu("nxsub - subdominios nginx", items, sel=sel, footer=f"{G['ud']} mover   Enter elegir   1-5 atajo   q salir",
+                    banner=lambda u, y, hh, ww, n: draw_banner(u, y, hh, ww, n, info))
+        if r is None or r == 4:
+            return
+        sel = r
+        [screen_new, screen_sites, screen_ports, screen_test][r](ui)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def need_root():
+    if os.geteuid() != 0 and not SIMULATED:
+        os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:])
+
+
+def cmd_list(args):
+    es = scan()
+    if not es:
+        print("(sin sitios)")
+    for e in es:
+        print(entry_row(e))
+    return 0
+
+
+def cmd_show(args):
+    e = find_entry(normalize_domain(args.domain))
+    if not e:
+        print("No existe ese sitio", file=sys.stderr)
+        return 1
+    print(e.text)
+    return 0
+
+
+def cmd_ports(args):
+    lp = listening_ports()
+    print(f"Siguiente puerto libre: {suggest_port()}")
+    for p in sorted(lp):
+        print(f"{p}\t{lp[p]}")
+    return 0
+
+
+def cmd_new(args):
+    s = Site(domain=normalize_domain(args.domain), kind=args.type, host=args.host,
+             port=args.port if args.port else (suggest_port() if args.type != "static" else 3000),
+             www=args.www, websocket=args.websocket, max_body=args.max_body,
+             perf_log=args.perf_log, static_root=args.root or "",
+             ssl_cert=args.ssl_cert or "", ssl_key=args.ssl_key or "")
+    s.maintenance = args.maintenance if args.maintenance is not None else (s.kind == "front")
+    errs = validate_site(s)
+    if errs:
+        flag = {"static_root": "root"}
+        for k, m in errs.items():
+            print(f"error en --{flag.get(k, k).replace('_', '-')}: {m}", file=sys.stderr)
+        return 2
+    plan = make_plan(s, args.layout)
+    for lvl, m in plan.warnings:
+        print(f"[{lvl}] {m}", file=sys.stderr)
+    if args.dry_run:
+        print(plan.text)
+        return 0
+    pc = port_conflicts(s, plan.existing)
+    if pc and not args.allow_port_conflict:
+        print(f"error: el puerto {s.port} ya esta en uso ({'; '.join(pc)}). "
+              "Elige otro con --port o usa --allow-port-conflict para continuar.", file=sys.stderr)
+        return 3
+    if plan.existing and not args.force:
+        print(f"Ya existe {plan.path}. Usa --force para reemplazarlo (se respalda).", file=sys.stderr)
+        return 1
+    ok, log = apply_plan(plan)
+    print(log)
+    if not ok:
+        return 1
+    if args.cert and plan.cert is None:
+        rc = subprocess.call(certbot_cmd(s, True)) if not SIMULATED else 0
+        if rc != 0:
+            print("certbot fallo; el sitio queda en HTTP.", file=sys.stderr)
+            return rc
+        ok, log = apply_plan(make_plan(s, args.layout, existing=load_entry(plan.path)))
+        print(log)
+        return 0 if ok else 1
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="nxsub", description="Crea y mantiene subdominios (proxy inverso) en nginx.")
+    ap.add_argument("--version", action="version", version=f"nxsub {VERSION}")
+    sub = ap.add_subparsers(dest="cmd")
+    n = sub.add_parser("new", help="crear sitio sin TUI")
+    n.add_argument("domain")
+    n.add_argument("--type", choices=list(KINDS), default="api")
+    n.add_argument("--port", type=int)
+    n.add_argument("--host", default="127.0.0.1")
+    n.add_argument("--root", help="carpeta (solo --type static)")
+    n.add_argument("--www", action="store_true")
+    n.add_argument("--no-websocket", dest="websocket", action="store_false")
+    n.add_argument("--maintenance", action=argparse.BooleanOptionalAction, default=None)
+    n.add_argument("--max-body", default="", help="client_max_body_size; por defecto no se escribe (hereda de nginx.conf)")
+    n.add_argument("--no-perf-log", dest="perf_log", action="store_false")
+    n.add_argument("--ssl-cert")
+    n.add_argument("--ssl-key")
+    n.add_argument("--layout", choices=["confd", "sites"])
+    n.add_argument("--cert", action="store_true", help="emitir certificado con certbot despues")
+    n.add_argument("--dry-run", action="store_true", help="solo imprime la config")
+    n.add_argument("--force", action="store_true")
+    n.add_argument("--allow-port-conflict", action="store_true", help="crear aunque el puerto ya este en uso")
+    n.add_argument("--no-conflicts", action="store_true",
+                   help="no leer los demas .conf (desactiva la revision de puertos/server_name)")
+    sub.add_parser("list", help="listar sitios")
+    sh = sub.add_parser("show", help="mostrar config")
+    sh.add_argument("domain")
+    sub.add_parser("ports", help="puertos en uso y siguiente libre")
+    args = ap.parse_args()
+
+    if args.cmd == "list":
+        return cmd_list(args)
+    if args.cmd == "show":
+        return cmd_show(args)
+    if args.cmd == "ports":
+        return cmd_ports(args)
+    if args.cmd == "new":
+        global AUTO_CONFLICTS
+        if args.no_conflicts:
+            AUTO_CONFLICTS = False
+        if not args.dry_run:
+            need_root()
+        return cmd_new(args)
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("La TUI necesita una terminal interactiva. Usa 'nxsub --help' para el modo CLI.", file=sys.stderr)
+        return 2
+    need_root()
+    global G
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    if "utf" not in (locale.getpreferredencoding(False) or "").lower():
+        try:
+            locale.setlocale(locale.LC_ALL, "C.UTF-8")
+        except locale.Error:
+            pass
+    G = GL_U if "utf" in (locale.getpreferredencoding(False) or "").lower() else GL_A
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(tui_main)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

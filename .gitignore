@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+
+# Respaldos / temporales que nxsub o tu editor puedan dejar
+*.bak
+*.bak-*
+*.removed-*
+*.swp
+*~
+
+# Entornos y secretos (por si acaso)
+.env
+*.pem
+*.key
+*.crt
+
+# Sistema
+.DS_Store

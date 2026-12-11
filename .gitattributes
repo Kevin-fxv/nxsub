@@ -1,0 +1,6 @@
+# Estos archivos se ejecutan en Linux: siempre finales de linea LF,
+# aunque se editen o clonen en Windows.
+nxsub       text eol=lf
+install.sh  text eol=lf
+*.md        text eol=lf
+*.png       binary
